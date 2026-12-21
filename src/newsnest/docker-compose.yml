@@ -1,0 +1,195 @@
+# ============================================================
+# NewsNest 0.9.1 for TOS 7 (#1064)
+# - Upstream: https://github.com/Lucifix/newsnest
+#   (AGPL-3.0, see upstream-LICENSE.txt; gh API agrees,
+#   LICENSE text itself settles it).
+#   Image definition is the upstream repo itself (Dockerfile
+#   at the repo root + .github/workflows/docker-publish.yml,
+#   which publishes the same build to GHCR and Docker Hub).
+# - Image: lucifix/newsnest:0.9.1 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-22: amd64
+#   69,179,935 B
+#   sha256:e298e045a4d8cefe411093f35a0faa40b60a5be620fabc827cab64695beef66b,
+#   arm64 69,081,361 B
+#   sha256:b9802cc2c4db685104a063566966d46124f897270f629ec0a7c95aeb14565945;
+#   manifest index sha256:5de507ab600d94e0d8c3afa3c1a0f28675b0faed78e99ba7706a26edd675e81a.
+#   The version tag 0.9.1 is pinned; latest is prohibited.
+#   NOTE: the upstream compose file uses the GHCR image
+#   (ghcr.io/lucifix/newsnest). This package uses the Docker
+#   Hub image instead (Docker Hub is required); the publish
+#   workflow pushes the same build to both registries.
+# - License: AGPL-3.0 (LICENSE, 34,523 B,
+#   sha256 0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0).
+# - Single container, one published port: Web UI on 8080
+#   inside, 19679 on the NAS (the x-app-meta web port). Plain
+#   HTTP, no TLS. SQLite (newsnest.db) in /data, config in
+#   /config. No external DB or service.
+# - Non-root: the image already runs as USER newsnest
+#   (uid 1000, created in the Dockerfile); there is no
+#   entrypoint script and no root operation anywhere in the
+#   image. This package only adds an inline entrypoint that
+#   (a) probes /config + /data writability (D18 live-dir
+#   fallback, because bootstrap.py exits when either dir is
+#   not writable), and (b) generates the required login
+#   password on first boot (NEWSNEST_PASSWORD is mandatory
+#   upstream: no password = all access refused with 503).
+#   The generated password is stored mode 600 in the data
+#   folder and never logged (F10). No capabilities are
+#   added, no privileged, no host network, no docker.sock.
+# - Auth (S4): there are NO fixed default credentials.
+#   First boot generates a random 32-hex-char password into
+#   data/.newsnest_password (mode 600). Read it from the app
+#   data folder to log in, then change it to your own
+#   password in Settings. LAN-only use; put a reverse proxy
+#   with authentication in front before exposing it beyond
+#   your LAN. Disclosed in all 26 langs.
+# - Telemetry (C8): none. NewsNest itself sends no
+#   telemetry (README) and there is no runtime update check.
+#   Outbound traffic is only the RSS/Atom feeds the user
+#   configures (the example config ships BBC World,
+#   Guardian World and others, so it works from first boot),
+#   favicon fetches from feed sites, and — only when the
+#   user sets an API key — headlines/snippets (+ article
+#   text for key points) to the Anthropic API or an
+#   OpenAI-compatible API. This package sets NO API key, so
+#   feeds show newest first and the daily AI spend cap
+#   ($0.50/day by default) never applies. No local AI server
+#   is bundled, so the upstream compose's extra_hosts
+#   (host.docker.internal for Ollama) is NOT included.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# - Healthcheck: the image ships a HEALTHCHECK (python
+#   urllib GET /health, 60s/5s/20s/3). The compose
+#   healthcheck repeats the same probe with the same values.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: lucifix/newsnest:0.9.1
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - PORT=8080
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    ports:
+      - "19679:8080"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1064.md section 4).
+    # Runs as uid 1000. The image has no ENTRYPOINT; its
+    # CMD is `python -m newsnest`, which this wrapper execs
+    # at the end. The wrapper only adds: (a) the CONFIG /
+    # DATA probe with a live-dir fallback for the D18
+    # review-lab state (appdata created root-owned —
+    # bootstrap.ensure_dirs() exits when /config or /data
+    # is not writable), and (b) first-start password
+    # generation (NEWSNEST_PASSWORD is mandatory upstream;
+    # without it the app refuses all access with 503).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # NewsNest 0.9.1 inline entrypoint.
+        # Stock order is: python -m newsnest -> bootstrap
+        # .ensure_dirs() (mkdir /config + /data, exit if not
+        # writable, seed config.example/ into an empty
+        # /config) -> uvicorn newsnest.web:app on 0.0.0.0
+        # :8080 with a 60 s in-process scheduler tick. This
+        # wrapper only adds: (a) the writability probe with
+        # a live-dir fallback (D18), (b) first-start
+        # NEWSNEST_PASSWORD generation (32 hex chars, mode
+        # 600, never logged). No chown, no setuid, no root
+        # operation of any kind is needed: the image already
+        # runs as USER newsnest (uid 1000).
+        set -eu
+        export TZ=UTC
+        # PORT is parameterised so the boot-check harness
+        # can run the same wrapper on a test port (18092).
+        # The package sets 8080.
+        export PORT="$${PORT:-8080}"
+        export HOME=/tmp
+        # CONFIG / DATA probe: the review lab creates
+        # appdata root-owned (D18 pattern), so fall back to
+        # a live dir under /tmp when /config or /data is not
+        # writable. On a normal install /config + /data are
+        # used. The live dir is chosen per-directory pair:
+        # both are redirected together so the password file
+        # and the database stay in one place.
+        if touch /config/.wprobe 2>/dev/null && touch /data/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe /data/.wprobe
+          CONFIG_DIR=/config
+          DATA_DIR=/data
+          LIVE=0
+        else
+          rm -f /config/.wprobe /data/.wprobe 2>/dev/null || true
+          CONFIG_DIR=/tmp/newsnest-live/config
+          DATA_DIR=/tmp/newsnest-live/data
+          LIVE=1
+          mkdir -p "$$CONFIG_DIR" "$$DATA_DIR"
+          # Take in readable existing files first, so an
+          # upgrade keeps its config, database and password.
+          # cp -r (not -a) so ownership is not preserved:
+          # as uid 1000, cp -a would fail trying to chown
+          # to root. Re-add write permission right after
+          # (HabitTrove trap: a 555 source would make the
+          # live dir read-only).
+          for f in config.yaml interests.md seed_examples.md; do
+            if [ -r "/config/$$f" ] && [ ! -e "$$CONFIG_DIR/$$f" ]; then
+              cp -r "/config/$$f" "$$CONFIG_DIR/$$f" 2>/dev/null || true
+            fi
+          done
+          for f in newsnest.db newsnest.db-wal newsnest.db-shm .newsnest_password; do
+            if [ -r "/data/$$f" ] && [ ! -e "$$DATA_DIR/$$f" ]; then
+              cp -r "/data/$$f" "$$DATA_DIR/$$f" 2>/dev/null || true
+            fi
+          done
+          chmod -R u+w "$$CONFIG_DIR" "$$DATA_DIR"
+        fi
+        export CONFIG_DIR DATA_DIR
+        echo "newsnest: LIVE=$$LIVE CONFIG_DIR=$$CONFIG_DIR DATA_DIR=$$DATA_DIR"
+        # NEWSNEST_PASSWORD: first start generates 32 hex
+        # chars (16 random bytes) into
+        # $DATA_DIR/.newsnest_password, mode 600. Never log
+        # it (F10). The file persists in appdata, so the
+        # password survives restarts. In live mode without a
+        # taken-in file, a new one is generated and the old
+        # password stops working (known D18 limit).
+        # NEWSNEST_CONFIG_DIR / NEWSNEST_DATA_DIR are the
+        # env names bootstrap.py reads (NEWSNEST_<name>).
+        export NEWSNEST_CONFIG_DIR="$$CONFIG_DIR"
+        export NEWSNEST_DATA_DIR="$$DATA_DIR"
+        if [ ! -f "$$DATA_DIR/.newsnest_password" ]; then
+          head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$$DATA_DIR/.newsnest_password"
+          chmod 600 "$$DATA_DIR/.newsnest_password"
+        fi
+        export NEWSNEST_PASSWORD="$(cat "$$DATA_DIR/.newsnest_password")"
+        # No API key is set by this package: without a key
+        # the app still works, newest first (README), and
+        # the daily AI spend cap ($0.50 by default) never
+        # applies. A user who wants AI ranking/summaries
+        # sets their own key later (ANTHROPIC_API_KEY or
+        # OPENAI_API_KEY with ai.provider: openai).
+        # Stock CMD, unchanged.
+        exec python -m newsnest
+    # Healthcheck: same probe as the image's built-in
+    # HEALTHCHECK (python urllib GET /health, 60s/5s/20s/3).
+    # /health is public (no auth) and returns
+    # {"status": "ok"} when the app is up.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)\""]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+x-app-meta:
+  web:
+    port: 19679
+    protocol: http
